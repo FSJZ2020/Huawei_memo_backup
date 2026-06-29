@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+env/
+.Python
+
+# 备份输出目录（含个人隐私数据，禁止提交）
+output/
+backup/
+exports/
+*.zip
+
+# 个人凭证 / Cookie（含敏感信息，禁止提交）
+config.json
+config.local.json
+cookie.txt
+*.cookie
+
+# 编辑器 / 系统
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# 日志
+*.log

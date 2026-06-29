@@ -1,0 +1,8 @@
+{
+  "cookie": "在此粘贴从 cloud.huawei.com 浏览器开发者工具里复制的完整 Cookie 字符串",
+  "output_dir": "output",
+  "formats": ["json", "md", "html", "txt", "pdf"],
+  "download_attachments": true,
+  "request_interval": 0.5,
+  "pdf_font": ""
+}
