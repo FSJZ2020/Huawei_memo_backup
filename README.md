@@ -1,4 +1,4 @@
-# HuaweiMemoBackup
+# HuaweiMemoBackup(华为备忘录备份导出)
 
 **Language: English | [简体中文](README.zh-CN.md)**
 
