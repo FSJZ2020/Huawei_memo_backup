@@ -10,6 +10,7 @@ import html
 import json
 import logging
 import os
+import re
 from datetime import datetime
 from typing import Optional
 
@@ -19,12 +20,23 @@ logger = logging.getLogger(__name__)
 
 SUPPORTED_FORMATS = ("json", "txt", "md", "html", "pdf")
 
+_INVALID_DIR_CHARS = re.compile(r'[\\/:*?"<>|\r\n\t]')
+_TODO_FILENAME = "待办清单"
+
 
 def _fmt_time(dt: Optional[datetime]) -> str:
     return dt.strftime("%Y-%m-%d %H:%M:%S") if dt else "未知时间"
 
 
+def _safe_dirname(name: str) -> str:
+    """把分类名清洗成安全的文件夹名，空则归入「未分类」。"""
+    cleaned = _INVALID_DIR_CHARS.sub("_", name or "").strip().strip(".")
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    return cleaned or "未分类"
+
+
 def _unique_path(directory: str, base: str, ext: str) -> str:
+    os.makedirs(directory, exist_ok=True)
     candidate = os.path.join(directory, f"{base}.{ext}")
     if not os.path.exists(candidate):
         return candidate
@@ -37,19 +49,26 @@ def _unique_path(directory: str, base: str, ext: str) -> str:
 
 
 class BaseExporter:
-    """导出器基类。"""
+    """导出器基类。``output_dir`` 为根输出目录，各导出器在其下建立自己的子目录。"""
 
     name = ""
 
     def __init__(self, output_dir: str) -> None:
-        self.output_dir = output_dir
+        self.root = output_dir
         os.makedirs(output_dir, exist_ok=True)
 
     def export(self, notes: list[Note], todos: list[Todo]) -> list[str]:
         raise NotImplementedError
 
-    def _rel(self, path: str) -> str:
-        return os.path.relpath(path, self.output_dir).replace("\\", "/")
+    def _subdir(self, name: str) -> str:
+        path = os.path.join(self.root, name)
+        os.makedirs(path, exist_ok=True)
+        return path
+
+    @staticmethod
+    def _rel(target_path: str, from_dir: str) -> str:
+        """计算 target_path 相对 from_dir 的路径（附件统一在 <root>/attachments）。"""
+        return os.path.relpath(target_path, from_dir).replace("\\", "/")
 
 
 class JsonExporter(BaseExporter):
@@ -58,7 +77,7 @@ class JsonExporter(BaseExporter):
     name = "json"
 
     def export(self, notes: list[Note], todos: list[Todo]) -> list[str]:
-        path = os.path.join(self.output_dir, "notes.json")
+        path = os.path.join(self._subdir("json"), "notes.json")
         payload = {
             "exported_at": datetime.now().isoformat(),
             "note_count": len(notes),
@@ -77,9 +96,11 @@ class TxtExporter(BaseExporter):
     name = "txt"
 
     def export(self, notes: list[Note], todos: list[Todo]) -> list[str]:
+        base = self._subdir("txt")
         paths: list[str] = []
         for note in notes:
-            path = _unique_path(self.output_dir, note.safe_filename(), "txt")
+            note_dir = os.path.join(base, _safe_dirname(note.folder))
+            path = _unique_path(note_dir, note.safe_filename(), "txt")
             lines = [
                 note.display_title,
                 "=" * 40,
@@ -99,11 +120,11 @@ class TxtExporter(BaseExporter):
             paths.append(path)
 
         if todos:
-            paths.append(self._export_todos(todos))
+            paths.append(self._export_todos(todos, base))
         return paths
 
-    def _export_todos(self, todos: list[Todo]) -> str:
-        path = _unique_path(self.output_dir, "待办清单", "txt")
+    def _export_todos(self, todos: list[Todo], base: str) -> str:
+        path = _unique_path(base, _TODO_FILENAME, "txt")
         lines = ["待办清单", "=" * 40, ""]
         for t in todos:
             mark = "[x]" if t.completed else "[ ]"
@@ -120,9 +141,11 @@ class MarkdownExporter(BaseExporter):
     name = "md"
 
     def export(self, notes: list[Note], todos: list[Todo]) -> list[str]:
+        base = self._subdir("md")
         paths: list[str] = []
         for note in notes:
-            path = _unique_path(self.output_dir, note.safe_filename(), "md")
+            note_dir = os.path.join(base, _safe_dirname(note.folder))
+            path = _unique_path(note_dir, note.safe_filename(), "md")
             parts = [f"# {note.display_title}", ""]
             meta = f"> 创建：{_fmt_time(note.created_dt)}　|　修改：{_fmt_time(note.modified_dt)}"
             if note.folder:
@@ -132,7 +155,7 @@ class MarkdownExporter(BaseExporter):
             for kind, value in note.content_blocks or [("text", note.text_content)]:
                 if kind == "image":
                     if value.local_path:
-                        parts.append(f"![{value.name}]({self._rel(value.local_path)})")
+                        parts.append(f"![{value.name}]({self._rel(value.local_path, note_dir)})")
                     else:
                         parts.append(f"*(图片: {value.name})*")
                 else:
@@ -143,11 +166,11 @@ class MarkdownExporter(BaseExporter):
             paths.append(path)
 
         if todos:
-            paths.append(self._export_todos(todos))
+            paths.append(self._export_todos(todos, base))
         return paths
 
-    def _export_todos(self, todos: list[Todo]) -> str:
-        path = _unique_path(self.output_dir, "待办清单", "md")
+    def _export_todos(self, todos: list[Todo], base: str) -> str:
+        path = _unique_path(base, _TODO_FILENAME, "md")
         parts = ["# 待办清单", ""]
         for t in todos:
             mark = "x" if t.completed else " "
@@ -181,38 +204,55 @@ class HtmlExporter(BaseExporter):
     """
 
     def export(self, notes: list[Note], todos: list[Todo]) -> list[str]:
-        path = os.path.join(self.output_dir, "notes.html")
+        out_dir = self._subdir("html")
+        paths: list[str] = []
+
         toc: list[str] = []
         blocks: list[str] = []
         for i, note in enumerate(notes):
             anchor = f"note-{i}"
             toc.append(f'<a href="#{anchor}">{html.escape(note.display_title)}</a>')
-            blocks.append(self._render_note(note, anchor))
+            blocks.append(self._render_note(note, anchor, out_dir))
+        notes_body = (
+            f'<p style="text-align:center;color:#888;">笔记 {len(notes)} 条　'
+            f"导出于 {datetime.now():%Y-%m-%d %H:%M}</p>"
+            f'<div class="toc note">{"".join(toc)}</div>'
+            f"{''.join(blocks)}"
+        )
+        notes_path = os.path.join(out_dir, "notes.html")
+        with open(notes_path, "w", encoding="utf-8") as fh:
+            fh.write(self._document("华为备忘录", notes_body))
+        paths.append(notes_path)
 
-        todo_html = self._render_todos(todos) if todos else ""
+        if todos:
+            todo_body = (
+                f'<p style="text-align:center;color:#888;">待办 {len(todos)} 条</p>'
+                f"{self._render_todos(todos)}"
+            )
+            todo_path = os.path.join(out_dir, f"{_TODO_FILENAME}.html")
+            with open(todo_path, "w", encoding="utf-8") as fh:
+                fh.write(self._document("待办清单", todo_body))
+            paths.append(todo_path)
 
-        document = f"""<!DOCTYPE html>
+        return paths
+
+    def _document(self, title: str, body: str) -> str:
+        return f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>华为备忘录备份</title>
+<title>{html.escape(title)}</title>
 <style>{self._CSS}</style>
 </head>
 <body>
-<h1>华为备忘录备份</h1>
-<p style="text-align:center;color:#888;">笔记 {len(notes)} 条　待办 {len(todos)} 条　导出于 {datetime.now():%Y-%m-%d %H:%M}</p>
-<div class="toc note">{''.join(toc)}</div>
-{''.join(blocks)}
-{todo_html}
+<h1>{html.escape(title)}</h1>
+{body}
 </body>
 </html>
 """
-        with open(path, "w", encoding="utf-8") as fh:
-            fh.write(document)
-        return [path]
 
-    def _render_note(self, note: Note, anchor: str) -> str:
+    def _render_note(self, note: Note, anchor: str, out_dir: str) -> str:
         meta = f"创建：{_fmt_time(note.created_dt)}　|　修改：{_fmt_time(note.modified_dt)}"
         if note.folder:
             meta += f"　|　分类：{html.escape(note.folder)}"
@@ -221,7 +261,7 @@ class HtmlExporter(BaseExporter):
             if kind == "image":
                 if value.local_path:
                     content_parts.append(
-                        f'<img src="{html.escape(self._rel(value.local_path))}" alt="{html.escape(value.name)}">'
+                        f'<img src="{html.escape(self._rel(value.local_path, out_dir))}" alt="{html.escape(value.name)}">'
                     )
                 else:
                     content_parts.append(f"<div>📎 {html.escape(value.name)}</div>")
@@ -268,20 +308,25 @@ class PdfExporter(BaseExporter):
             raise RuntimeError("导出 PDF 需要安装 reportlab：pip install reportlab") from exc
 
         font_name = self._register_font()
-        path = os.path.join(self.output_dir, "notes.pdf")
-        doc = SimpleDocTemplate(
-            path, pagesize=A4,
-            leftMargin=18 * mm, rightMargin=18 * mm,
-            topMargin=18 * mm, bottomMargin=18 * mm,
-            title="华为备忘录备份",
-        )
+        out_dir = self._subdir("pdf")
         base = getSampleStyleSheet()
         title_style = ParagraphStyle("T", parent=base["Heading2"], fontName=font_name, fontSize=14, spaceAfter=4)
         meta_style = ParagraphStyle("M", parent=base["Normal"], fontName=font_name, fontSize=8, textColor="#888888", spaceAfter=6)
         body_style = ParagraphStyle("B", parent=base["Normal"], fontName=font_name, fontSize=10.5, leading=16)
 
-        max_w = doc.width
-        story = [Paragraph("华为备忘录备份", title_style), Spacer(1, 8)]
+        def new_doc(filename: str, doc_title: str):
+            return SimpleDocTemplate(
+                os.path.join(out_dir, filename), pagesize=A4,
+                leftMargin=18 * mm, rightMargin=18 * mm,
+                topMargin=18 * mm, bottomMargin=18 * mm,
+                title=doc_title,
+            )
+
+        paths: list[str] = []
+
+        notes_doc = new_doc("notes.pdf", "华为备忘录")
+        max_w = notes_doc.width
+        story = [Paragraph("华为备忘录", title_style), Spacer(1, 8)]
         for note in notes:
             story.append(Paragraph(self._esc(note.display_title), title_style))
             meta = f"创建：{_fmt_time(note.created_dt)} | 修改：{_fmt_time(note.modified_dt)}"
@@ -304,15 +349,20 @@ class PdfExporter(BaseExporter):
                     if body.strip():
                         story.append(Paragraph(body, body_style))
             story.append(Spacer(1, 14))
+        notes_doc.build(story)
+        paths.append(os.path.join(out_dir, "notes.pdf"))
 
         if todos:
-            story.append(Paragraph("待办清单", title_style))
+            todo_doc = new_doc(f"{_TODO_FILENAME}.pdf", "待办清单")
+            todo_story = [Paragraph("待办清单", title_style), Spacer(1, 8)]
             for t in todos:
                 mark = "☑" if t.completed else "☐"
-                story.append(Paragraph(self._esc(f"{mark} {t.body}"), body_style))
+                extra = f"　（提醒：{_fmt_time(t.reminder_dt)}）" if t.reminder_dt else ""
+                todo_story.append(Paragraph(self._esc(f"{mark} {t.body}{extra}"), body_style))
+            todo_doc.build(todo_story)
+            paths.append(os.path.join(out_dir, f"{_TODO_FILENAME}.pdf"))
 
-        doc.build(story)
-        return [path]
+        return paths
 
     @staticmethod
     def _fit_image(Image, utils, path: str, max_w: float):
