@@ -1,10 +1,12 @@
 """华为云空间备忘录客户端。
 
-通过登录态 Cookie 调用 cloud.huawei.com 的私有接口抓取备忘录。
+通过登录态 Cookie 调用 cloud.huawei.com 的私有接口抓取备忘录、待办与图片。
 
-涉及的两个核心接口（均为 POST，JSON body）：
-  - 列表：https://cloud.huawei.com/notepad/simplenote/query
-  - 详情：https://cloud.huawei.com/notepad/note/query
+接口（均在真实账号上验证过）：
+  - 列表：POST /notepad/simplenote/query    → noteList / taskList / discardList + startCursor
+  - 分类：POST /notepad/notetag/query       → backLoglist（分类名、颜色）
+  - 详情：POST /notepad/note/query          → content.html_content + attachments
+  - 下载：GET  /proxy/v1/download/<enc>     → 附件二进制
 
 注意：这些都是华为未公开的内部接口，随时可能变化；本工具仅用于备份你
 自己账号下的数据。
@@ -17,21 +19,31 @@ import logging
 import time
 import uuid
 from typing import Any, Iterator, Optional
+from urllib.parse import quote
 
 import requests
 
-from .models import Attachment, Note
+from .models import Attachment, Note, Todo
 
 logger = logging.getLogger(__name__)
 
-LIST_URL = "https://cloud.huawei.com/notepad/simplenote/query"
-DETAIL_URL = "https://cloud.huawei.com/notepad/note/query"
+BASE = "https://cloud.huawei.com"
+LIST_URL = f"{BASE}/notepad/simplenote/query"
+DETAIL_URL = f"{BASE}/notepad/note/query"
+TAG_URL = f"{BASE}/notepad/notetag/query"
+DOWNLOAD_BASE = f"{BASE}/proxy/v1/download/"
+
+# 下载路径模板：kind / noteGuid / assetId / versionId 四个占位
+DOWNLOAD_PATH_TMPL = (
+    "/v2/dataSync/callback/v1/1001/kind/{kind}/record/{note_guid}"
+    "/assets/{asset_id}/revisions/{version_id}"
+)
 
 DEFAULT_HEADERS = {
     "Content-Type": "application/json",
     "Accept": "application/json, text/plain, */*",
-    "Origin": "https://cloud.huawei.com",
-    "Referer": "https://cloud.huawei.com/",
+    "Origin": BASE,
+    "Referer": f"{BASE}/",
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
         "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
@@ -61,6 +73,8 @@ class HuaweiCloudClient:
         headers = dict(DEFAULT_HEADERS)
         headers["Cookie"] = self.cookie
         self.session.headers.update(headers)
+        # 由列表接口返回，详情/下载都需要
+        self.start_cursor: str = ""
 
     # ------------------------------------------------------------------ #
     # 底层请求
@@ -69,12 +83,12 @@ class HuaweiCloudClient:
     def _trace_id() -> str:
         return uuid.uuid4().hex
 
-    def _post(self, url: str, payload: dict[str, Any]) -> dict[str, Any]:
+    def _post_json(self, url: str, payload: dict[str, Any]) -> dict[str, Any]:
         try:
             resp = self.session.post(
                 url, data=json.dumps(payload), timeout=self.timeout
             )
-        except requests.RequestException as exc:  # 网络层异常
+        except requests.RequestException as exc:
             raise HuaweiCloudError(f"请求 {url} 失败：{exc}") from exc
 
         if resp.status_code != 200:
@@ -90,90 +104,145 @@ class HuaweiCloudClient:
         try:
             data = resp.json()
         except json.JSONDecodeError as exc:
-            # 多半是被重定向到了登录页（返回 HTML）
             raise HuaweiCloudError(
                 f"请求 {url} 返回的不是 JSON，通常意味着未登录或 Cookie 失效。"
                 f"响应片段：{text[:200]}"
             ) from exc
 
-        self._check_business_code(url, data)
+        self._check_result(url, data)
         return data
 
     @staticmethod
-    def _check_business_code(url: str, data: dict[str, Any]) -> None:
-        """检查华为接口的业务返回码。"""
-        # 不同接口字段不完全一致，尽量宽松地探测错误码。
-        code = data.get("code")
-        if code is None:
-            rsp = data.get("rspInfo")
-            if isinstance(rsp, dict):
-                code = rsp.get("code")
-        if code not in (None, 0, "0", 200, "200"):
-            msg = data.get("msg") or data.get("message") or ""
-            raise HuaweiCloudError(
-                f"接口 {url} 返回业务错误码 {code} {msg}（Cookie 失效或无权限时常见）。"
-            )
+    def _check_result(url: str, data: dict[str, Any]) -> None:
+        """检查华为接口的 Result 业务码。"""
+        result = data.get("Result")
+        if isinstance(result, dict):
+            code = str(result.get("code", "0"))
+            desc = result.get("desc", "")
+            # code "0" 且 desc 含 "not found" 属于单条资源问题，交由上层处理
+            if code not in ("0", "200", "") and "success" not in desc.lower():
+                raise HuaweiCloudError(
+                    f"接口 {url} 返回业务错误：code={code} desc={desc}"
+                    "（Cookie 失效、无权限或接口变更时常见）。"
+                )
 
     def _sleep(self) -> None:
         if self.request_interval:
             time.sleep(self.request_interval)
 
     # ------------------------------------------------------------------ #
-    # 业务接口
+    # 列表：笔记 + 待办 + 回收站
     # ------------------------------------------------------------------ #
-    def list_note_summaries(self) -> list[dict[str, Any]]:
-        """获取所有备忘录的概要列表（标题、guid、时间等）。"""
+    def list_all(self) -> tuple[list[Note], list[Todo]]:
+        """一次拉取全部笔记与待办。"""
         payload = {"guids": "", "traceId": self._trace_id()}
-        data = self._post(LIST_URL, payload)
+        data = self._post_json(LIST_URL, payload)
+        self.start_cursor = str(data.get("startCursor") or "")
         rsp = data.get("rspInfo") or {}
-        note_list = rsp.get("noteList")
-        if note_list is None:
+
+        note_items = rsp.get("noteList")
+        if note_items is None:
             raise HuaweiCloudError(
                 "列表接口未返回 noteList 字段，接口结构可能已变更。"
-                f"实际返回的顶层字段：{list(data.keys())}"
+                f"实际顶层字段：{list(data.keys())}，rspInfo 字段：{list(rsp.keys())}"
             )
-        logger.info("共获取到 %d 条备忘录概要。", len(note_list))
-        return note_list
+
+        notes = [self._parse_note_summary(it) for it in note_items]
+        notes = [n for n in notes if n.guid]
+
+        todos = [self._parse_todo(it) for it in (rsp.get("taskList") or [])]
+        todos = [t for t in todos if t.body or t.guid]
+
+        logger.info("获取到 %d 条笔记、%d 条待办。", len(notes), len(todos))
+        return notes, todos
 
     @staticmethod
-    def _parse_summary(item: dict[str, Any]) -> Note:
-        """把列表项解析为 Note（仅含概要信息）。"""
+    def _load_data(item: dict[str, Any]) -> dict[str, Any]:
         raw = item.get("data")
-        data: dict[str, Any] = {}
         if isinstance(raw, str):
             try:
-                data = json.loads(raw)
+                return json.loads(raw)
             except json.JSONDecodeError:
-                data = {}
-        elif isinstance(raw, dict):
-            data = raw
+                return {}
+        if isinstance(raw, dict):
+            return raw
+        return {}
 
-        guid = data.get("guid") or item.get("guid") or ""
-        title = data.get("title") or ""
-        note = Note(
-            guid=str(guid),
-            title=str(title),
+    def _parse_note_summary(self, item: dict[str, Any]) -> Note:
+        data = self._load_data(item)
+        guid = str(data.get("guid") or item.get("guid") or "")
+        return Note(
+            guid=guid,
+            kind=str(item.get("kind") or "newnote"),
+            note_guid=str(item.get("noteGuid") or ""),
+            title=str(data.get("title") or ""),
             created=data.get("created") or data.get("createTime"),
             modified=data.get("modified") or data.get("modifyTime"),
-            folder=str(data.get("folder") or data.get("tag") or ""),
-            favorite=bool(data.get("favorite") or data.get("top") or False),
+            tag_id=str(data.get("tag_id") or ""),
+            fold_id=str(data.get("fold_id") or ""),
+            favorite=bool(data.get("favorite")),
+            has_attachment=bool(data.get("has_attachment")),
+            has_todo=bool(data.get("has_todo")),
             raw_summary={"item": item, "data": data},
         )
-        return note
 
+    def _parse_todo(self, item: dict[str, Any]) -> Todo:
+        data = self._load_data(item)
+        return Todo(
+            guid=str(data.get("guid") or item.get("guid") or ""),
+            body=str(data.get("mBody") or ""),
+            completed=bool(data.get("mComplete")),
+            created=data.get("mOrdinaDate") or data.get("mCreatedTime"),
+            modified=data.get("mModifiedTime"),
+            due_date=data.get("mDueDate"),
+            reminder_time=data.get("mReminderTime"),
+            importance=int(data.get("mImportance") or 0),
+            raw=data,
+        )
+
+    # ------------------------------------------------------------------ #
+    # 分类标签
+    # ------------------------------------------------------------------ #
+    def fetch_tags(self) -> dict[str, dict[str, str]]:
+        """返回 {guid: {"name":..., "color":...}} 的分类映射。"""
+        try:
+            data = self._post_json(TAG_URL, {"traceId": self._trace_id()})
+        except HuaweiCloudError as exc:
+            logger.warning("获取分类失败（忽略）：%s", exc)
+            return {}
+        rsp = data.get("rspInfo") or {}
+        tags: dict[str, dict[str, str]] = {}
+        for item in rsp.get("backLoglist") or []:
+            d = self._load_data(item)
+            content = d.get("content") if isinstance(d.get("content"), dict) else d
+            guid = str(content.get("guid") or item.get("guid") or "")
+            name = str(content.get("name") or "")
+            if guid and name:
+                tags[guid] = {"name": name, "color": str(content.get("color") or "")}
+        logger.info("获取到 %d 个分类。", len(tags))
+        return tags
+
+    # ------------------------------------------------------------------ #
+    # 笔记详情
+    # ------------------------------------------------------------------ #
     def fetch_note_detail(self, note: Note) -> Note:
-        """根据 guid 拉取备忘录正文与附件，回填到传入的 Note。"""
+        """根据 guid + kind 拉取正文与附件，回填到 note。"""
         payload = {
-            "guid": note.guid,
             "ctagNoteInfo": "",
-            "ctagNoteTag": "",
-            "startCursor": "",
+            "startCursor": self.start_cursor,
+            "guid": note.guid,
+            "kind": note.kind or "newnote",
             "traceId": self._trace_id(),
         }
-        data = self._post(DETAIL_URL, payload)
-        rsp = data.get("rspInfo") or {}
-        detail_raw = rsp.get("data")
+        data = self._post_json(DETAIL_URL, payload)
+        rsp = data.get("rspInfo")
+        if not isinstance(rsp, dict) or not rsp:
+            result = data.get("Result") or {}
+            raise HuaweiCloudError(
+                f"笔记 {note.guid} 详情为空（kind={note.kind}）：{result}"
+            )
 
+        detail_raw = rsp.get("data")
         detail: dict[str, Any] = {}
         if isinstance(detail_raw, str):
             try:
@@ -182,86 +251,83 @@ class HuaweiCloudClient:
                 detail = {}
         elif isinstance(detail_raw, dict):
             detail = detail_raw
-
         note.raw_detail = detail
 
         content = detail.get("content")
         if isinstance(content, dict):
-            note.html_content = (
-                content.get("html_content")
-                or content.get("htmlContent")
-                or content.get("content")
-                or ""
+            note.html_content = str(
+                content.get("html_content") or content.get("content") or ""
             )
+            if not note.title:
+                note.title = str(content.get("title") or "")
         elif isinstance(content, str):
             note.html_content = content
 
-        # 标题可能在详情里更完整
-        if not note.title:
-            note.title = str(detail.get("title") or "")
-
-        note.attachments = self._parse_attachments(detail.get("fileList"))
+        note.attachments = self._parse_attachments(rsp.get("attachments"), note)
         return note
 
     @staticmethod
-    def _parse_attachments(file_list: Any) -> list[Attachment]:
-        if not isinstance(file_list, list):
+    def _parse_attachments(raw_list: Any, note: Note) -> list[Attachment]:
+        if not isinstance(raw_list, list):
             return []
-        attachments: list[Attachment] = []
-        for f in file_list:
+        out: list[Attachment] = []
+        for f in raw_list:
             if not isinstance(f, dict):
                 continue
-            url = ""
-            for key in ("url", "downloadUrl", "downloadURL", "path", "fileUrl"):
-                value = f.get(key)
-                if isinstance(value, str) and value.startswith("http"):
-                    url = value
-                    break
-            attachments.append(
+            usage = str(f.get("usage") or f.get("name") or "")
+            out.append(
                 Attachment(
-                    name=str(f.get("name") or f.get("fileName") or ""),
-                    file_id=str(f.get("fileId") or f.get("id") or f.get("guid") or ""),
-                    url=url,
-                    mime=str(f.get("mime") or f.get("type") or ""),
+                    name=usage,
+                    asset_id=str(f.get("assetId") or ""),
+                    version_id=str(f.get("versionId") or ""),
+                    kind=note.kind,
+                    note_guid=note.guid,
+                    resource_type=int(f.get("resourceType") or 0),
+                    resource_length=int(f.get("resourceLength") or 0),
+                    is_original="_original." in usage,
                     raw=f,
                 )
             )
-        return attachments
+        return out
 
-    def iter_notes(self, with_detail: bool = True) -> Iterator[Note]:
-        """遍历所有备忘录，逐条返回（默认拉取正文详情）。"""
-        summaries = self.list_note_summaries()
-        total = len(summaries)
-        for idx, item in enumerate(summaries, start=1):
-            note = self._parse_summary(item)
-            if not note.guid:
-                logger.warning("第 %d 条备忘录缺少 guid，已跳过。", idx)
-                continue
-            if with_detail:
-                try:
-                    self.fetch_note_detail(note)
-                except HuaweiCloudError as exc:
-                    logger.warning("拉取备忘录 %s 详情失败：%s", note.guid, exc)
-                self._sleep()
+    def iter_notes_with_detail(self, notes: list[Note]) -> Iterator[Note]:
+        """依次拉取每条笔记的详情。"""
+        total = len(notes)
+        for idx, note in enumerate(notes, start=1):
+            try:
+                self.fetch_note_detail(note)
+            except HuaweiCloudError as exc:
+                logger.warning("拉取笔记 %s 详情失败：%s", note.guid, exc)
             logger.info("[%d/%d] %s", idx, total, note.display_title)
             yield note
+            self._sleep()
 
     # ------------------------------------------------------------------ #
     # 附件下载
     # ------------------------------------------------------------------ #
-    def download_attachment(self, attachment: Attachment, dest_path: str) -> bool:
+    def _download_url(self, att: Attachment) -> str:
+        path = DOWNLOAD_PATH_TMPL.format(
+            kind=att.kind,
+            note_guid=att.note_guid,
+            asset_id=att.asset_id,
+            version_id=att.version_id,
+        )
+        return DOWNLOAD_BASE + quote(path, safe="")
+
+    def download_attachment(self, att: Attachment, dest_path: str) -> bool:
         """下载单个附件到指定路径，成功返回 True。"""
-        if not attachment.url:
+        if not att.downloadable:
             return False
+        url = self._download_url(att)
         try:
-            resp = self.session.get(attachment.url, timeout=self.timeout, stream=True)
+            resp = self.session.get(url, timeout=self.timeout, stream=True)
             resp.raise_for_status()
         except requests.RequestException as exc:
-            logger.warning("下载附件 %s 失败：%s", attachment.name, exc)
+            logger.warning("下载附件 %s 失败：%s", att.name, exc)
             return False
         with open(dest_path, "wb") as fh:
             for chunk in resp.iter_content(chunk_size=8192):
                 if chunk:
                     fh.write(chunk)
-        attachment.local_path = dest_path
+        att.local_path = dest_path
         return True

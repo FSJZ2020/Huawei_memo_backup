@@ -8,14 +8,14 @@
 
 ## 特性
 
-- 📥 抓取华为云空间里的全部备忘录（标题、正文、创建/修改时间、附件信息）
-- 🖼️ 自动尝试下载备忘录中的图片附件
+- 📥 抓取华为云空间里的全部**笔记 + 待办事项**（标题、正文、创建/修改时间、分类、收藏）
+- 🖼️ **自动下载原图**并在笔记中**按原顺序还原图文混排**（文字与图片穿插的位置正确）
 - 🧩 多格式导出，**导出时可任意选择**：
-  - `json` —— 结构化数据（含原始字段），便于二次处理
-  - `txt` —— 每条一个纯文本文件
-  - `md` —— 每条一个 Markdown 文件
-  - `html` —— 单页网页，带目录与样式，方便浏览
-  - `pdf` —— 单个 PDF（内置中文字体，无需额外安装字体）
+  - `json` —— 结构化数据（含原始字段、待办、分类），便于二次处理
+  - `txt` —— 每条笔记一个纯文本文件，待办汇总一个文件
+  - `md` —— 每条笔记一个 Markdown 文件（图片以相对路径内联）
+  - `html` —— 单页网页，带目录、样式、内联图片，方便浏览
+  - `pdf` —— 单个 PDF（图文混排，内置中文字体，无需额外安装字体）
 - 🔐 通过浏览器登录态 Cookie 鉴权，**数据只在你本机处理**，不上传任何第三方服务器
 
 ---
@@ -100,6 +100,7 @@ python -m huawei_memo_backup --config config.json -y
 | `-f, --format` | 选择导出格式（可多选）：`json txt md html pdf` |
 | `-o, --output` | 输出目录，默认 `output` |
 | `--no-attachments` | 不下载图片附件 |
+| `--no-todos` | 不导出待办事项 |
 | `--interval` | 每条详情请求间隔秒数，默认 `0.5`，避免请求过快 |
 | `--pdf-font` | 自定义 PDF 中文字体（TTF 文件路径），不填用内置字体 |
 | `-y, --yes` | 非交互模式，不弹任何提示 |
@@ -113,27 +114,32 @@ python -m huawei_memo_backup --config config.json -y
 
 ```
 output/
-├── notes.json          # 全部备忘录的结构化数据
-├── notes.html          # 单页浏览版
-├── notes.pdf           # PDF 版
-├── 购物清单.md          # 每条一个 md
-├── 购物清单.txt          # 每条一个 txt
-└── attachments/        # 下载到的图片附件
-    └── 购物清单_1.jpg
+├── notes.json          # 全部笔记 + 待办 + 分类的结构化数据
+├── notes.html          # 单页浏览版（含目录、内联图片、待办）
+├── notes.pdf           # PDF 版（图文混排）
+├── 某条笔记.md          # 每条笔记一个 md（图片相对路径内联）
+├── 某条笔记.txt          # 每条笔记一个 txt
+├── 待办清单.md / .txt   # 待办事项汇总
+└── attachments/        # 自动下载的原图
+    └── 某条笔记_1.jpg
 ```
 
 ---
 
 ## 工作原理
 
-工具调用华为云空间的两个内部接口（需登录态 Cookie）：
+工具调用华为云空间的内部接口（需登录态 Cookie），流程如下：
 
 | 用途 | 接口 |
 | --- | --- |
-| 备忘录列表 | `POST https://cloud.huawei.com/notepad/simplenote/query` |
-| 备忘录详情 | `POST https://cloud.huawei.com/notepad/note/query` |
+| 列表（笔记 + 待办） | `POST /notepad/simplenote/query` → `noteList` / `taskList` / `startCursor` |
+| 分类标签 | `POST /notepad/notetag/query` |
+| 笔记详情 | `POST /notepad/note/query`（需传 `guid` + 该笔记的 `kind` + `startCursor`） |
+| 图片下载 | `GET /proxy/v1/download/<编码路径>`（用详情返回的 `assetId`/`versionId` 拼出） |
 
-列表接口返回每条笔记的标题、`guid`、时间；详情接口按 `guid` 返回正文 HTML 与附件列表。工具把 HTML 解析为纯文本，再分发给各导出器。
+1. 列表接口一次返回全部笔记与待办；每条笔记带 `kind`（`note` 旧格式 / `newnote` 新格式）。
+2. 详情接口返回正文 `html_content`（`<element type="Text"/Attachment">` 结构，中文为 `&#xxxxx;` 数字实体）与附件元数据。
+3. 解析器按 element 顺序还原图文；图片经 `/proxy/v1/download` 下载原图。
 
 > 这些是华为**未公开**的私有接口，可能随时调整。如果抓取失败，多半是 Cookie 失效或接口变更。建议先用 `-f json -v` 跑一遍，查看 `notes.json` 里的原始字段（`raw_summary` / `raw_detail`）排查问题。
 
@@ -144,7 +150,7 @@ output/
 - **提示「返回的不是 JSON / Cookie 失效」**：重新登录网页端并复制最新 Cookie。
 - **抓不到任何备忘录**：确认手机端已开启备忘录云同步且同步完成，网页端能看到笔记。
 - **PDF 中文不显示**：内置使用 reportlab 的中文字体；如仍有问题，用 `--pdf-font` 指定本机一个中文 TTF（如 Windows 的 `C:\Windows\Fonts\msyh.ttc`）。
-- **图片没下载下来**：网页端返回的附件不一定带可直接下载的 URL，此时会保留附件名而跳过下载，可在 `notes.json` 中查看附件原始信息。
+- **图片没下载下来**：手写涂鸦笔记会下载其渲染好的 `graffiti.jpg`；若个别附件缺少 `assetId/versionId` 会跳过并保留文件名，可在 `notes.json` 中查看附件原始信息。
 
 ---
 
@@ -158,6 +164,6 @@ output/
 
 ## 致谢
 
-接口调用方式参考了社区开源项目
+接口结构经本项目在真实账号上独立抓包验证；早期思路参考了社区开源项目
 [formero009/huawei_note_downloader](https://github.com/formero009/huawei_note_downloader)
 与 [thsrite/huawei_note_to_xiaomi_note](https://github.com/thsrite/huawei_note_to_xiaomi_note)。

@@ -3,6 +3,7 @@
   "output_dir": "output",
   "formats": ["json", "md", "html", "txt", "pdf"],
   "download_attachments": true,
+  "include_todos": true,
   "request_interval": 0.5,
   "pdf_font": ""
 }

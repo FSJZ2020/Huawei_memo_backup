@@ -1,81 +1,116 @@
 """备忘录正文解析。
 
-华为备忘录的正文是一段带自定义标签（如 <hw_font>）的 HTML，图片通常以
-占位文本/占位标签出现。这里负责把 HTML 转为可读纯文本，并尽量把图片占位
-替换为对应的附件文件名。
+华为备忘录正文形如：
+
+    <note>
+      <element type="Text"><hw_font>&#25105;...</hw_font><br></element>
+      <element type="Attachment">/data/.../images/xxx.jpg</element>
+    </note>
+
+其中中文以 &#xxxxx; 数字实体编码，图片以 Attachment element 按顺序穿插。
+本模块把它解析为有序的 content_blocks（文本块 / 图片块），并生成纯文本。
 """
 
 from __future__ import annotations
 
 import html
 import logging
+import os
 import re
-from typing import Optional
 
 from bs4 import BeautifulSoup
 
-from .models import Note
+from .models import Attachment, Note
 
 logger = logging.getLogger(__name__)
 
-# 华为正文里常见的图片占位文本
-_IMAGE_PLACEHOLDERS = ("图片", "[图片]", "image", "[image]")
+
+def _basename(path: str) -> str:
+    return os.path.basename(path.replace("\\", "/")).strip()
 
 
-def html_to_text(raw_html: str) -> str:
-    """把备忘录 HTML 转为纯文本，尽量保留换行。"""
-    if not raw_html:
-        return ""
-    text = html.unescape(raw_html)
-    try:
-        soup = BeautifulSoup(text, "html.parser")
-    except Exception:  # noqa: BLE001 - 解析失败时退化为去标签
-        return _strip_tags(text)
+def _strip_original(name: str) -> str:
+    """把 xxx_original.jpg 归一化为 xxx.jpg，用于匹配。"""
+    root, ext = os.path.splitext(name)
+    if root.endswith("_original"):
+        root = root[: -len("_original")]
+    return root + ext
 
-    # 块级标签转换成换行，避免所有文字粘连在一起
-    for br in soup.find_all(["br"]):
+
+def _match_attachment(filename: str, note: Note) -> Attachment | None:
+    """按文件名匹配附件，优先返回原图（_original）。"""
+    target = _strip_original(filename)
+    candidates = [a for a in note.attachments if _strip_original(a.name) == target]
+    if not candidates:
+        # 退而求其次：文件名子串匹配
+        candidates = [a for a in note.attachments if filename and filename in a.name]
+    if not candidates:
+        return None
+    candidates.sort(key=lambda a: (not a.is_original, -a.resource_length))
+    return candidates[0]
+
+
+def _element_text(el) -> str:
+    """把一个 Text element 转为纯文本，保留换行。"""
+    for br in el.find_all("br"):
         br.replace_with("\n")
-    for block in soup.find_all(["p", "div", "li", "tr"]):
-        block.append("\n")
-
-    result = soup.get_text()
-    return _normalize_whitespace(result)
-
-
-def _strip_tags(text: str) -> str:
-    return _normalize_whitespace(re.sub(r"<[^>]+>", "", text))
+    text = el.get_text()
+    return html.unescape(text)
 
 
 def _normalize_whitespace(text: str) -> str:
     text = text.replace("\u00a0", " ").replace("\xa0", " ")
     text = re.sub(r"[ \t]+\n", "\n", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
-    return text.strip()
-
-
-def apply_attachment_names(text: str, note: Note) -> str:
-    """把正文里的图片占位文本，按顺序替换为附件文件名标记。"""
-    if not note.attachments or not text:
-        return text
-
-    names = [a.name or f"附件{i + 1}" for i, a in enumerate(note.attachments)]
-    counter = {"idx": 0}
-
-    pattern = re.compile("|".join(re.escape(p) for p in _IMAGE_PLACEHOLDERS))
-
-    def _replace(_match: re.Match[str]) -> str:
-        idx = counter["idx"]
-        if idx < len(names):
-            counter["idx"] += 1
-            return f"[图片: {names[idx]}]"
-        return _match.group(0)
-
-    return pattern.sub(_replace, text)
+    return text.strip("\n")
 
 
 def parse_note(note: Note) -> Note:
-    """把 Note 的 html_content 解析成 text_content，并处理图片占位。"""
-    text = html_to_text(note.html_content)
-    text = apply_attachment_names(text, note)
-    note.text_content = text
+    """解析 note.html_content，填充 content_blocks 与 text_content。"""
+    blocks: list[tuple[str, object]] = []
+    raw = note.html_content or ""
+
+    if raw.strip():
+        soup = BeautifulSoup(html.unescape(raw), "html.parser")
+        elements = soup.find_all("element")
+
+        if elements:
+            for el in elements:
+                etype = (el.get("type") or "").lower()
+                if etype == "attachment":
+                    filename = _basename(el.get_text())
+                    att = _match_attachment(filename, note)
+                    if att is not None:
+                        blocks.append(("image", att))
+                    else:
+                        blocks.append(("text", f"[图片: {filename}]"))
+                else:
+                    txt = _element_text(el)
+                    if txt.strip():
+                        blocks.append(("text", txt))
+        else:
+            # 没有 element 结构，整体当文本
+            for br in soup.find_all("br"):
+                br.replace_with("\n")
+            txt = soup.get_text()
+            if txt.strip():
+                blocks.append(("text", txt))
+
+    # 合并相邻文本块，生成纯文本
+    text_parts: list[str] = []
+    merged: list[tuple[str, object]] = []
+    for kind, value in blocks:
+        if kind == "text":
+            text_parts.append(str(value))
+            if merged and merged[-1][0] == "text":
+                merged[-1] = ("text", str(merged[-1][1]) + str(value))
+            else:
+                merged.append(("text", str(value)))
+        else:
+            att = value  # Attachment
+            text_parts.append(f"[图片: {att.name}]")  # type: ignore[union-attr]
+            merged.append((kind, value))
+
+    note.content_blocks = merged
+    note.text_content = _normalize_whitespace("\n".join(text_parts))
     return note

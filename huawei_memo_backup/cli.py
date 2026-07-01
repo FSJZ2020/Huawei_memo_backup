@@ -88,6 +88,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-attachments", action="store_true", help="不下载图片等附件"
     )
     parser.add_argument(
+        "--no-todos", action="store_true", help="不导出待办事项"
+    )
+    parser.add_argument(
         "--interval", type=float, default=0.5, help="每条详情请求之间的间隔秒数（默认 0.5）"
     )
     parser.add_argument(
@@ -120,6 +123,10 @@ def resolve_settings(args: argparse.Namespace) -> dict:
     if args.no_attachments:
         download_attachments = False
 
+    include_todos = config.get("include_todos", True)
+    if args.no_todos:
+        include_todos = False
+
     interval = args.interval if args.interval != 0.5 else config.get("request_interval", 0.5)
     pdf_font = args.pdf_font or config.get("pdf_font", "")
 
@@ -138,6 +145,7 @@ def resolve_settings(args: argparse.Namespace) -> dict:
         "formats": formats,
         "output_dir": output_dir,
         "download_attachments": download_attachments,
+        "include_todos": include_todos,
         "request_interval": interval,
         "pdf_font": pdf_font,
     }
@@ -163,6 +171,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             output_dir=settings["output_dir"],
             formats=settings["formats"],
             download_attachments=settings["download_attachments"],
+            include_todos=settings["include_todos"],
             request_interval=settings["request_interval"],
             pdf_font=settings["pdf_font"],
         )
