@@ -46,7 +46,7 @@ pip install -r requirements.txt
 5. 点击该请求 → **Headers（标头）** → 找到 **Request Headers** 里的 `Cookie:` 字段，**完整复制**它后面的一长串内容。
 6. **把复制的内容保存成一个文本文件**（例如 `cookie.txt`，一行即可），运行时用 `--cookie-file cookie.txt`。
 
-> ⚠️ **不要在终端里直接粘贴 Cookie**：这串很长，在部分终端（尤其 Windows PowerShell）里会被截断或串行，导致丢失像 `HWWAFSESID` 这样的关键 Cookie —— 表现为**文本能导出、但图片全部下载失败（403）**。请务必用 `--cookie-file` 从文件读取，最稳妥。
+> 💡 Cookie 很长，用 `--cookie-file cookie.txt` 从文件读取通常比在终端里直接粘贴更省心（避免个别终端把超长字符串换行/截断）；但两种方式都能正常工作，工具会自动清理粘贴时混入的空白。
 >
 > ⚠️ Cookie 等同于你的登录凭证，**请勿分享给他人或提交到代码仓库**（`cookie.txt` 已在 `.gitignore` 中）。Cookie 会过期，失效后重新复制即可。
 
@@ -153,6 +153,7 @@ output/
 - **提示「返回的不是 JSON / Cookie 失效」**：重新登录网页端并复制最新 Cookie。
 - **抓不到任何备忘录**：确认手机端已开启备忘录云同步且同步完成，网页端能看到笔记。
 - **PDF 中文不显示**：内置使用 reportlab 的中文字体；如仍有问题，用 `--pdf-font` 指定本机一个中文 TTF（如 Windows 的 `C:\Windows\Fonts\msyh.ttc`）。
+- **图片下载报 403**：登录会话已过期（图片下载走 `/proxy` 令牌服务，校验比文字接口更严）。重新登录 cloud.huawei.com 复制最新 Cookie 即可。
 - **图片没下载下来**：手写涂鸦笔记会下载其渲染好的 `graffiti.jpg`；若个别附件缺少 `assetId/versionId` 会跳过并保留文件名，可在 `notes.json` 中查看附件原始信息。
 
 ---

@@ -66,9 +66,8 @@ def _prompt_formats() -> list[str]:
 
 def _prompt_cookie() -> str:
     print(
-        "\n[强烈建议] 在终端直接粘贴超长 Cookie 容易被截断，导致图片下载 403。\n"
-        "推荐把完整 Cookie 存成一个文本文件，然后用 --cookie-file cookie.txt 运行。\n"
-        "若仍要现在粘贴，请确保一次性粘贴完整（获取方法见 README）："
+        "\n[提示] Cookie 很长，也可以存成文本文件后用 --cookie-file cookie.txt 运行，更省心。\n"
+        "现在粘贴请确保一次性粘贴完整（获取方法见 README）："
     )
     return _normalize_cookie(input("Cookie："))
 
