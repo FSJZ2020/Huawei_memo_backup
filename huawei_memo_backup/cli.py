@@ -36,9 +36,14 @@ def _load_config(path: str) -> dict:
         return json.load(fh)
 
 
+def _normalize_cookie(cookie: str) -> str:
+    """去掉换行等，避免粘贴时混入的空白破坏 Cookie。"""
+    return " ".join(cookie.split()).strip()
+
+
 def _read_cookie_from_file(path: str) -> str:
     with open(path, "r", encoding="utf-8") as fh:
-        return fh.read().strip()
+        return _normalize_cookie(fh.read())
 
 
 def _prompt_formats() -> list[str]:
@@ -60,8 +65,12 @@ def _prompt_formats() -> list[str]:
 
 
 def _prompt_cookie() -> str:
-    print("\n请粘贴从 cloud.huawei.com 复制的 Cookie（获取方法见 README），然后回车：")
-    return input("Cookie：").strip()
+    print(
+        "\n[强烈建议] 在终端直接粘贴超长 Cookie 容易被截断，导致图片下载 403。\n"
+        "推荐把完整 Cookie 存成一个文本文件，然后用 --cookie-file cookie.txt 运行。\n"
+        "若仍要现在粘贴，请确保一次性粘贴完整（获取方法见 README）："
+    )
+    return _normalize_cookie(input("Cookie："))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -141,7 +150,7 @@ def resolve_settings(args: argparse.Namespace) -> dict:
         formats = list(SUPPORTED_FORMATS)
 
     return {
-        "cookie": cookie,
+        "cookie": _normalize_cookie(cookie) if cookie else cookie,
         "formats": formats,
         "output_dir": output_dir,
         "download_attachments": download_attachments,

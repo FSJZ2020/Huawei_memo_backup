@@ -70,11 +70,24 @@ class HuaweiCloudClient:
         self.request_interval = max(0.0, request_interval)
         self.timeout = timeout
         self.session = requests.Session()
-        headers = dict(DEFAULT_HEADERS)
-        headers["Cookie"] = self.cookie
-        self.session.headers.update(headers)
+        self.session.headers.update(DEFAULT_HEADERS)
+        # 关键：把 Cookie 装进 cookie jar（带 domain），而不是钉成静态请求头。
+        # 静态 Cookie 头会导致 /proxy 下载令牌服务校验失败（403）。
+        self._load_cookies(self.cookie)
         # 由列表接口返回，详情/下载都需要
         self.start_cursor: str = ""
+
+    def _load_cookies(self, cookie_str: str) -> None:
+        for part in cookie_str.split(";"):
+            part = part.strip()
+            if "=" not in part:
+                continue
+            key, value = part.split("=", 1)
+            key = key.strip()
+            if key:
+                self.session.cookies.set(
+                    key, value.strip(), domain="cloud.huawei.com"
+                )
 
     # ------------------------------------------------------------------ #
     # 底层请求
@@ -314,14 +327,30 @@ class HuaweiCloudClient:
         )
         return DOWNLOAD_BASE + quote(path, safe="")
 
+    # 下载请求附带的头，与网页端前端保持一致
+    _DOWNLOAD_HEADERS = {
+        "x-hw-client-mode": "frontend",
+        "x-hw-os-brand": "Web",
+    }
+
     def download_attachment(self, att: Attachment, dest_path: str) -> bool:
         """下载单个附件到指定路径，成功返回 True。"""
         if not att.downloadable:
             return False
         url = self._download_url(att)
+        headers = dict(self._DOWNLOAD_HEADERS)
+        headers["x-hw-trace-id"] = self._trace_id()
         try:
-            resp = self.session.get(url, timeout=self.timeout, stream=True)
+            resp = self.session.get(
+                url, headers=headers, timeout=self.timeout, stream=True
+            )
             resp.raise_for_status()
+        except requests.HTTPError as exc:
+            if resp is not None and resp.status_code == 403:
+                self._warn_403_once()
+            else:
+                logger.warning("下载附件 %s 失败：%s", att.name, exc)
+            return False
         except requests.RequestException as exc:
             logger.warning("下载附件 %s 失败：%s", att.name, exc)
             return False
@@ -331,3 +360,16 @@ class HuaweiCloudClient:
                     fh.write(chunk)
         att.local_path = dest_path
         return True
+
+    _warned_403 = False
+
+    def _warn_403_once(self) -> None:
+        if HuaweiCloudClient._warned_403:
+            logger.warning("下载附件失败：403 Forbidden（已忽略后续同类提示）。")
+            return
+        HuaweiCloudClient._warned_403 = True
+        logger.warning(
+            "下载图片 403 Forbidden：登录会话可能已过期（图片下载的令牌服务校验较严）。\n"
+            "  → 请重新登录 cloud.huawei.com，复制最新的完整 Cookie 存成 cookie.txt，\n"
+            "    再运行 python -m huawei_memo_backup --cookie-file cookie.txt"
+        )

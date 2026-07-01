@@ -44,8 +44,11 @@ pip install -r requirements.txt
 3. 按 `F12` 打开开发者工具，切到 **Network（网络）** 面板。
 4. 在页面上随便点开一条备忘录，让它发起请求；在请求列表里找到 `simplenote/query` 或 `note/query` 这类请求。
 5. 点击该请求 → **Headers（标头）** → 找到 **Request Headers** 里的 `Cookie:` 字段，**完整复制**它后面的一长串内容。
+6. **把复制的内容保存成一个文本文件**（例如 `cookie.txt`，一行即可），运行时用 `--cookie-file cookie.txt`。
 
-> ⚠️ Cookie 等同于你的登录凭证，**请勿分享给他人或提交到代码仓库**。Cookie 会过期，失效后重新复制即可。
+> ⚠️ **不要在终端里直接粘贴 Cookie**：这串很长，在部分终端（尤其 Windows PowerShell）里会被截断或串行，导致丢失像 `HWWAFSESID` 这样的关键 Cookie —— 表现为**文本能导出、但图片全部下载失败（403）**。请务必用 `--cookie-file` 从文件读取，最稳妥。
+>
+> ⚠️ Cookie 等同于你的登录凭证，**请勿分享给他人或提交到代码仓库**（`cookie.txt` 已在 `.gitignore` 中）。Cookie 会过期，失效后重新复制即可。
 
 ---
 
